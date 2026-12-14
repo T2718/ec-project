@@ -1,13 +1,18 @@
-# ec_video_helper_v2.py
+# ec_video_helper_v3.py
 #
-# v1からの機能の差分 (v2):
-#   1. yt-dlpのダウンロードを「バックグラウンドジョブ」化。通信(SSE)が切れてもダウンロードは止まらず、
-#      切断時にyt-dlpを強制終了しない。これにより「接続部分で動画データが壊れる」問題を解消。
-#      (v1の「切断時にyt-dlpをkill」と、再開時の二重起動が破損の原因だった)
-#   2. 進捗取得をSSEからポーリング(/yt-dlp/status)に変更。通信エラーが出ても自動で再接続して表示を継続。
-#   3. 同じURLで「yt-dlp 取得」を再度押すと、実行中のジョブに再接続する(二重起動しない)。
-#   4. yt-dlpが失敗した場合、サーバー側で最大5回まで自動再試行(.partから再開)。
-#   5. yt-dlpの出力行が長い場合のreadline上限エラーを回避(limit拡張)。
+# v2からの機能の差分 (v3):
+#   1. 「自作(手動解析)」のダウンロードも、yt-dlpと同じバックグラウンドジョブ方式に変更 (/direct/start)。
+#      サーバーが動画をdownloads/へ保存し、切断されたらRangeで続きから自動再開、最後まで自動で完了させる。
+#      完了後にブラウザへ保存/再生リンクを表示。.m3u8 の場合は自動でyt-dlpジョブに切り替え。
+#   2. ボタンの押し直しは不要。通信エラー・サーバー再起動(ジョブ消失)・ページ再読み込みのいずれでも
+#      クライアントが自動で再開する (localStorageに実行中ジョブを記録)。
+#   3. yt-dlp側: 再試行回数を30回に増やし、180秒無応答(停止)を検知したら自動で止めて続きから再開。
+#      最初から1%も進まない失敗(URL不正など)は3回で打ち切り。
+#   4. 破損防止: 再開は「書き込み済みバイト数」からのRange指定のみ。サーバーがRangeを無視した場合は最初からやり直す。
+#      Accept-Encoding: identity で圧縮によるサイズ不一致を防止。
+#
+# v2の差分:
+#   yt-dlpのバックグラウンドジョブ化 / 進捗ポーリング / 同URL再押しで再接続 / 自動再試行 / readline上限拡張
 #
 # v1の差分:
 #   Quartのタイムアウト無効化 / stderr統合 / SSEハートビート / yt-dlpオプション追加 /
@@ -22,7 +27,7 @@ import hashlib
 import pathlib
 import itertools
 import asyncio
-from urllib.parse import urlparse, quote
+from urllib.parse import urlparse, quote, unquote
 from quart import Quart, request, render_template_string, Response, stream_with_context
 import httpx
 import aiofiles
@@ -496,6 +501,7 @@ HTML_TEMPLATE = """
       });
 
       function renderManualResult(data, originalUrl) {
+        window.pendingDirectUrl = data.video_url || '';
         let infoRows = '';
         if (data.information) {
           for (const [k, v] of Object.entries(data.information)) {
@@ -514,7 +520,7 @@ HTML_TEMPLATE = """
         if (data.video_url) {
           html += `
             <p>・直接動画: <a href="${data.video_url}" target="_blank">ブラウザで動画を開く</a></p>
-            <a class="download-btn" href="/download?video_url=${encodeURIComponent(data.video_url)}">📥 この動画をダウンロード (MP4保存)</a>
+            <button type="button" class="download-btn" onclick="downloadDirect(window.pendingDirectUrl)">📥 この動画をダウンロード (自動で最後まで取得)</button>
           `;
         } else {
           html += `<p style="color: orange;">⚠️ 動画URLの解析に失敗したか、ページ内に見つかりませんでした。</p>`;
@@ -532,10 +538,30 @@ HTML_TEMPLATE = """
       });
 
       let pollToken = 0;
+      const ACTIVE_JOB_KEY = 'ec_active_job';
 
       function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
 
-      async function downloadWithYtdlp(targetUrl) {
+      function saveActiveJob(kind, url) {
+        try { localStorage.setItem(ACTIVE_JOB_KEY, JSON.stringify({ kind: kind, url: url })); } catch (e) {}
+      }
+
+      function clearActiveJob() {
+        try { localStorage.removeItem(ACTIVE_JOB_KEY); } catch (e) {}
+      }
+
+      function downloadWithYtdlp(targetUrl) { return runJob('ytdlp', targetUrl); }
+      function downloadDirect(targetUrl) { return runJob('direct', targetUrl); }
+
+      async function startJob(kind, targetUrl) {
+        const endpoint = kind === 'direct' ? '/direct/start?video_url=' : '/yt-dlp/start?url=';
+        const res = await fetch(endpoint + encodeURIComponent(targetUrl));
+        return await res.json();
+      }
+
+      // ジョブ実行: 通信エラー・サーバー再起動があっても、完了またはエラー確定まで自動で再接続・再開する
+      async function runJob(kind, targetUrl) {
+        if (!targetUrl) return alert('URLを入力してください');
         if (currentEventSource) currentEventSource.close();
         const myToken = ++pollToken;
 
@@ -544,47 +570,45 @@ HTML_TEMPLATE = """
         progressBox.style.display = 'block';
         progressBox.innerText = '🚀 ダウンロードジョブを開始しています...';
         resultContainer.innerHTML = '';
+        saveActiveJob(kind, targetUrl);
+
+        const showError = (message) => {
+          clearActiveJob();
+          progressBox.style.display = 'none';
+          resultContainer.innerHTML = `<div class="card" style="color: red;">❌ ${escapeHtml(message || 'エラー')}</div>`;
+        };
 
         let jobId = null;
-        // ジョブ開始 (通信失敗時は再試行)
-        while (myToken === pollToken && !jobId) {
-          try {
-            const res = await fetch('/yt-dlp/start?url=' + encodeURIComponent(targetUrl));
-            const data = await res.json();
-            if (!data.ok) {
-              progressBox.style.display = 'none';
-              resultContainer.innerHTML = `<div class="card" style="color: red;">❌ エラー: ${data.message}</div>`;
-              return;
-            }
-            jobId = data.job;
-          } catch (e) {
-            progressBox.innerText = '🔄 サーバーへ接続中...';
-            await sleep(2000);
-          }
-        }
-
-        // 進捗ポーリング (通信エラーが出てもサーバー側のダウンロードは継続される)
         let failCount = 0;
+
         while (myToken === pollToken) {
           try {
+            if (!jobId) {
+              const started = await startJob(kind, targetUrl);
+              if (!started.ok) { showError(started.message); return; }
+              jobId = started.job;
+            }
+
             const res = await fetch('/yt-dlp/status?job=' + encodeURIComponent(jobId));
+            if (res.status === 404) {
+              // サーバー再起動などでジョブが消えた → 自動で再開 (.partから続きを取得)
+              jobId = null;
+              progressBox.innerText = '🔄 サーバーが再起動したため、続きから自動再開します...';
+              await sleep(2000);
+              continue;
+            }
             const data = await res.json();
             failCount = 0;
 
-            if (!data.ok) {
-              progressBox.style.display = 'none';
-              resultContainer.innerHTML = `<div class="card" style="color: red;">❌ エラー: ${data.message}</div>`;
-              return;
-            }
             if (data.status === 'running') {
               progressBox.innerText = data.progress;
             } else if (data.status === 'done') {
+              clearActiveJob();
               progressBox.innerText = '✅ サーバー上の処理が完了しました！即時ダウンロードできます。';
               renderCompletedVideo(data.file_url, data.stream_url, targetUrl);
               return;
             } else if (data.status === 'error') {
-              progressBox.style.display = 'none';
-              resultContainer.innerHTML = `<div class="card" style="color: red;">❌ ダウンロード失敗: ${escapeHtml(data.error || '')}</div>`;
+              showError('ダウンロード失敗: ' + (data.error || ''));
               return;
             }
           } catch (e) {
@@ -594,6 +618,17 @@ HTML_TEMPLATE = """
           await sleep(1500);
         }
       }
+
+      // ページ再読み込み後も、実行中だったジョブを自動で再開する
+      window.addEventListener('load', function () {
+        try {
+          const saved = JSON.parse(localStorage.getItem(ACTIVE_JOB_KEY) || 'null');
+          if (saved && saved.url) {
+            document.getElementById('url-input').value = saved.url;
+            runJob(saved.kind, saved.url);
+          }
+        } catch (e) {}
+      });
 
       function renderCompletedVideo(fileUrl, streamUrl, originalUrl) {
         let html = `
@@ -997,7 +1032,8 @@ async def run_ytdlp_job(job):
         "--print", "after_move:FILEPATH:%(filepath)s",
         url
     ]
-    max_attempts = 5
+    max_attempts = 30
+    stall_sec = 180
 
     try:
         for attempt in range(1, max_attempts + 1):
@@ -1010,9 +1046,14 @@ async def run_ytdlp_job(job):
             )
             error_lines = []
             last_progress_time = 0.0
+            stalled = False
 
             while True:
-                line = await process.stdout.readline()
+                try:
+                    line = await asyncio.wait_for(process.stdout.readline(), timeout=stall_sec)
+                except asyncio.TimeoutError:
+                    stalled = True
+                    break
                 if not line:
                     break
                 line_str = line.decode('utf-8', errors='ignore').strip()
@@ -1026,6 +1067,8 @@ async def run_ytdlp_job(job):
                         job['filename'] = line_str.split("Destination:", 1)[1].strip()
                     elif "has already been downloaded" in line_str:
                         job['filename'] = line_str.split("[download]", 1)[1].replace("has already been downloaded", "").strip()
+                    if '%' in line_str:
+                        job['downloaded_any'] = True
                     now = time.monotonic()
                     if now - last_progress_time >= 0.5:
                         last_progress_time = now
@@ -1037,17 +1080,31 @@ async def run_ytdlp_job(job):
                 elif line_str.startswith("[hlsnative]") or line_str.startswith("[info]"):
                     job['progress'] = f"ℹ️ {line_str}"
 
-            await process.wait()
-
-            if process.returncode == 0:
-                job['status'] = 'done'
-                job['progress'] = '完了しました！'
-                return
+            if stalled:
+                # 停止を検知: 穏やかに終了させ、続きから再開する
+                process.terminate()
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=10)
+                except asyncio.TimeoutError:
+                    process.kill()
+                    await process.wait()
+                error_lines.append("一定時間応答がなかったため再接続しました")
+            else:
+                await process.wait()
+                if process.returncode == 0:
+                    job['status'] = 'done'
+                    job['progress'] = '完了しました！'
+                    return
 
             job['error'] = "\n".join(error_lines) or f"終了コード {process.returncode}"
+
+            # 1%も進まない失敗(URL不正・非対応サイトなど)は早めに打ち切る
+            if not job['downloaded_any'] and attempt >= 3:
+                break
+
             if attempt < max_attempts:
-                job['progress'] = f"⚠️ 失敗したため再試行します ({attempt}/{max_attempts}) 続きから再開します..."
-                await asyncio.sleep(3)
+                job['progress'] = f"⚠️ 中断されたため自動で再開します ({attempt}/{max_attempts}) 続きから再開します..."
+                await asyncio.sleep(min(3 * attempt, 15))
 
         job['status'] = 'error'
     except Exception as e:
@@ -1055,32 +1112,152 @@ async def run_ytdlp_job(job):
         job['error'] = f"サーバー内部エラー: {e}"
 
 
+def direct_filename(url, key):
+    name = unquote(pathlib.Path(urlparse(url).path).name) or "video.mp4"
+    name = re.sub(r'[\\/:*?"<>|]', '_', name)
+    return f"{key}_{name}"
+
+
+async def run_direct_job(job):
+    """自作(直接URL)ダウンロード: 切断されたらRangeで続きから自動再開して最後まで完了させる"""
+    url = job['url']
+    final_path = DOWNLOAD_DIR / direct_filename(url, job['key'])
+    part_path = final_path.with_name(final_path.name + '.part')
+    job['filename'] = final_path.name
+
+    max_attempts = 100
+    headers = {**FETCH_HEADERS, "Referer": url, "Accept-Encoding": "identity"}
+    timeout = httpx.Timeout(connect=20.0, read=30.0, write=30.0, pool=30.0)
+
+    try:
+        if final_path.exists() and final_path.stat().st_size > 0:
+            job['status'] = 'done'
+            job['progress'] = '完了しました！'
+            return
+
+        for attempt in range(1, max_attempts + 1):
+            job['attempt'] = attempt
+            start_size = part_path.stat().st_size if part_path.exists() else 0
+            req_headers = dict(headers)
+            if start_size > 0:
+                req_headers['Range'] = f'bytes={start_size}-'
+
+            try:
+                transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0", retries=3)
+                async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, transport=transport) as client:
+                    async with client.stream('GET', url, headers=req_headers) as r:
+                        r.raise_for_status()
+
+                        mode = 'wb'
+                        total = None
+                        if r.status_code == 206:
+                            cr = re.match(r'bytes (\d+)-(\d+)/(\d+|\*)', r.headers.get('Content-Range', ''))
+                            if cr and int(cr.group(1)) == start_size:
+                                mode = 'ab'
+                                if cr.group(3) != '*':
+                                    total = int(cr.group(3))
+                            else:
+                                # 開始位置が合わない場合は破損防止のため最初からやり直す
+                                if part_path.exists():
+                                    part_path.unlink()
+                                raise IOError("サーバーの再開位置が一致しないため最初からやり直します")
+                        else:
+                            # Rangeが無視された(200) → 最初から
+                            start_size = 0
+                            cl = r.headers.get('Content-Length')
+                            total = int(cl) if cl and cl.isdigit() else None
+
+                        downloaded = start_size
+                        last_progress_time = 0.0
+                        async with aiofiles.open(part_path, mode) as f:
+                            async for chunk in r.aiter_bytes(chunk_size=65536):
+                                await f.write(chunk)
+                                downloaded += len(chunk)
+                                now = time.monotonic()
+                                if now - last_progress_time >= 0.5:
+                                    last_progress_time = now
+                                    mb = downloaded / 1048576
+                                    if total:
+                                        job['progress'] = f"📥 {mb:.1f}MB / {total / 1048576:.1f}MB ({downloaded * 100 / total:.1f}%)"
+                                    else:
+                                        job['progress'] = f"📥 {mb:.1f}MB"
+
+                size = part_path.stat().st_size
+                if total is None or size >= total:
+                    part_path.replace(final_path)
+                    job['status'] = 'done'
+                    job['progress'] = '完了しました！'
+                    return
+                raise IOError(f"途中で切断されました ({size}/{total})")
+
+            except httpx.HTTPStatusError as e:
+                code = e.response.status_code
+                if code == 416 and part_path.exists():
+                    # 既に全量取得済み
+                    part_path.replace(final_path)
+                    job['status'] = 'done'
+                    job['progress'] = '完了しました！'
+                    return
+                if code in (401, 403, 404, 410):
+                    job['status'] = 'error'
+                    job['error'] = f"動画サーバーがエラーを返しました: {code}"
+                    return
+                job['error'] = f"HTTPエラー: {code}"
+            except Exception as e:
+                job['error'] = str(e) or e.__class__.__name__
+
+            job['progress'] = f"⚠️ 中断されたため自動で再開します ({attempt}/{max_attempts}) {job['error'][:80]}"
+            await asyncio.sleep(min(2 * attempt, 10))
+
+        job['status'] = 'error'
+    except Exception as e:
+        job['status'] = 'error'
+        job['error'] = f"サーバー内部エラー: {e}"
+
+
+def start_job(key, url, runner):
+    job = JOBS.get(key)
+    if job:
+        if job['status'] == 'running':
+            return key
+        if job['status'] == 'done' and job['filename'] and resolve_download_file(job['filename']):
+            return key
+
+    job = {
+        'key': key,
+        'url': url,
+        'status': 'running',
+        'progress': '🚀 ダウンロードを開始します...',
+        'filename': None,
+        'error': '',
+        'attempt': 0,
+        'downloaded_any': False,
+    }
+    JOBS[key] = job
+    job['task'] = asyncio.create_task(runner(job))
+    return key
+
+
 @app.route('/yt-dlp/start')
 async def yt_dlp_start():
     url = request.args.get('url', '').strip()
     if not url or not re.match(r'^https?://', url):
         return {'ok': False, 'message': '不正なURLです'}, 400
+    key = start_job(job_key(url), url, run_ytdlp_job)
+    return {'ok': True, 'job': key}
 
-    key = job_key(url)
-    job = JOBS.get(key)
 
-    # 実行中、または完了済み(ファイルあり)のジョブには再接続するだけ
-    if job:
-        if job['status'] == 'running':
-            return {'ok': True, 'job': key}
-        if job['status'] == 'done' and job['filename'] and resolve_download_file(job['filename']):
-            return {'ok': True, 'job': key}
+@app.route('/direct/start')
+async def direct_start():
+    url = request.args.get('video_url', '').strip()
+    if not url or not re.match(r'^https?://', url):
+        return {'ok': False, 'message': '不正なURLです'}, 400
 
-    job = {
-        'url': url,
-        'status': 'running',
-        'progress': '🚀 yt-dlpのダウンロードを開始します...',
-        'filename': None,
-        'error': '',
-        'attempt': 0,
-    }
-    JOBS[key] = job
-    job['task'] = asyncio.create_task(run_ytdlp_job(job))
+    # m3u8 はプレイリストなので yt-dlp に任せる
+    if urlparse(url).path.lower().endswith('.m3u8'):
+        key = start_job(job_key(url), url, run_ytdlp_job)
+    else:
+        key = start_job(job_key('direct:' + url), url, run_direct_job)
     return {'ok': True, 'job': key}
 
 
