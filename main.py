@@ -1,22 +1,24 @@
-# ec_video_helper_v1.py
+# ec_video_helper_v2.py
 #
-# 元ファイル(EC Video Helper 統合版)からの機能の差分 (v1):
-#   1. 長い動画で止まる主因の修正: Quart の RESPONSE_TIMEOUT / BODY_TIMEOUT (既定60秒) を無効化し、
-#      ストリーミング応答(SSE・ダウンロード・再生)が途中で打ち切られないようにした。
-#   2. yt-dlp の stderr を stdout に統合。stderr を読まずに溜めてプロセスが固まる問題を解消。
-#   3. SSE にハートビート(15秒ごと)を追加。Render等のプロキシによるアイドル切断を防止。
-#   4. yt-dlp に -N 4 / --retries / --fragment-retries / --socket-timeout を追加し、長時間DLの安定性を向上。
-#   5. 最終ファイル名を --print after_move:filepath で確実に取得。
-#   6. クライアント切断時に yt-dlp プロセスを停止し、孤児プロセスを防止。
-#   7. /stream/file に Range 対応を追加 (長い動画でもシーク可能)。パストラバーサル対策も追加。
-#   8. Selenium のページ読み込みタイムアウトを120秒に設定。
-#   9. yt-dlp の進捗表示を間引き(0.5秒に1回)し、SSE の送信量を削減。
+# v1からの機能の差分 (v2):
+#   1. yt-dlpのダウンロードを「バックグラウンドジョブ」化。通信(SSE)が切れてもダウンロードは止まらず、
+#      切断時にyt-dlpを強制終了しない。これにより「接続部分で動画データが壊れる」問題を解消。
+#      (v1の「切断時にyt-dlpをkill」と、再開時の二重起動が破損の原因だった)
+#   2. 進捗取得をSSEからポーリング(/yt-dlp/status)に変更。通信エラーが出ても自動で再接続して表示を継続。
+#   3. 同じURLで「yt-dlp 取得」を再度押すと、実行中のジョブに再接続する(二重起動しない)。
+#   4. yt-dlpが失敗した場合、サーバー側で最大5回まで自動再試行(.partから再開)。
+#   5. yt-dlpの出力行が長い場合のreadline上限エラーを回避(limit拡張)。
+#
+# v1の差分:
+#   Quartのタイムアウト無効化 / stderr統合 / SSEハートビート / yt-dlpオプション追加 /
+#   Range対応 / パストラバーサル対策 / Seleniumタイムアウト / 進捗の間引き
 
 import os
 import re
 import ast
 import json
 import time
+import hashlib
 import pathlib
 import itertools
 import asyncio
@@ -529,41 +531,68 @@ HTML_TEMPLATE = """
         downloadWithYtdlp(url);
       });
 
-      function downloadWithYtdlp(targetUrl) {
+      let pollToken = 0;
+
+      function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+
+      async function downloadWithYtdlp(targetUrl) {
         if (currentEventSource) currentEventSource.close();
-        finished = false;
+        const myToken = ++pollToken;
 
         const progressBox = document.getElementById('progress-box');
         const resultContainer = document.getElementById('result-container');
         progressBox.style.display = 'block';
-        progressBox.innerText = '🚀 バックグラウンドでyt-dlpによるダウンロードを開始しました...';
+        progressBox.innerText = '🚀 ダウンロードジョブを開始しています...';
         resultContainer.innerHTML = '';
 
-        currentEventSource = new EventSource('/yt-dlp?action=download&url=' + encodeURIComponent(targetUrl));
-
-        currentEventSource.onmessage = function (event) {
-          const data = JSON.parse(event.data);
-
-          if (data.type === 'progress') {
-            progressBox.innerText = data.message;
-          } else if (data.type === 'success') {
-            finished = true;
-            progressBox.innerText = '✅ サーバー上の処理が完了しました！即時ダウンロードできます。';
-            renderCompletedVideo(data.data.file_url, data.data.stream_url, targetUrl);
-            currentEventSource.close();
-          } else if (data.type === 'error') {
-            finished = true;
-            progressBox.style.display = 'none';
-            resultContainer.innerHTML = `<div class="card" style="color: red;">❌ エラー: ${data.message}</div>`;
-            currentEventSource.close();
+        let jobId = null;
+        // ジョブ開始 (通信失敗時は再試行)
+        while (myToken === pollToken && !jobId) {
+          try {
+            const res = await fetch('/yt-dlp/start?url=' + encodeURIComponent(targetUrl));
+            const data = await res.json();
+            if (!data.ok) {
+              progressBox.style.display = 'none';
+              resultContainer.innerHTML = `<div class="card" style="color: red;">❌ エラー: ${data.message}</div>`;
+              return;
+            }
+            jobId = data.job;
+          } catch (e) {
+            progressBox.innerText = '🔄 サーバーへ接続中...';
+            await sleep(2000);
           }
-        };
+        }
 
-        currentEventSource.onerror = function () {
-          // 完了済みの場合は何もしない。EventSourceの自動再接続(=再ダウンロード)も防ぐため必ず閉じる
-          if (!finished) progressBox.innerText = '⚠️ 通信エラーが発生しました。';
-          currentEventSource.close();
-        };
+        // 進捗ポーリング (通信エラーが出てもサーバー側のダウンロードは継続される)
+        let failCount = 0;
+        while (myToken === pollToken) {
+          try {
+            const res = await fetch('/yt-dlp/status?job=' + encodeURIComponent(jobId));
+            const data = await res.json();
+            failCount = 0;
+
+            if (!data.ok) {
+              progressBox.style.display = 'none';
+              resultContainer.innerHTML = `<div class="card" style="color: red;">❌ エラー: ${data.message}</div>`;
+              return;
+            }
+            if (data.status === 'running') {
+              progressBox.innerText = data.progress;
+            } else if (data.status === 'done') {
+              progressBox.innerText = '✅ サーバー上の処理が完了しました！即時ダウンロードできます。';
+              renderCompletedVideo(data.file_url, data.stream_url, targetUrl);
+              return;
+            } else if (data.status === 'error') {
+              progressBox.style.display = 'none';
+              resultContainer.innerHTML = `<div class="card" style="color: red;">❌ ダウンロード失敗: ${escapeHtml(data.error || '')}</div>`;
+              return;
+            }
+          } catch (e) {
+            failCount++;
+            progressBox.innerText = `🔄 通信が切れました。再接続中... (${failCount}) ※サーバー側のダウンロードは継続中です`;
+          }
+          await sleep(1500);
+        }
       }
 
       function renderCompletedVideo(fileUrl, streamUrl, originalUrl) {
@@ -936,107 +965,140 @@ async def yt_dlp_route():
                 yield sse("error", message=f"JSON解析エラー: {e}")
             return
 
-        elif action == 'download':
-            yield sse("progress", message="🚀 yt-dlpのダウンロードを開始します...")
-            output_template = str(DOWNLOAD_DIR / "%(id)s.%(ext)s")
+        else:
+            yield sse("error", message="ダウンロードは /yt-dlp/start を使用してください")
 
-            cmd = [
-                "yt-dlp",
-                "-f", "b[ext=mp4]/b",
-                "-o", output_template,
-                "--newline",
-                "--progress",
-                "--no-warnings",
-                "-N", "4",                      # [v1] フラグメント並列DL
-                "--retries", "10",              # [v1]
-                "--fragment-retries", "10",     # [v1]
-                "--socket-timeout", "30",       # [v1]
-                "--print", "after_move:FILEPATH:%(filepath)s",  # [v1] 最終ファイルパス取得
-                url
-            ]
+    return sse_response(generate_stream())
 
-            # [v1] stderr を stdout に統合 (読まれない stderr が詰まってプロセスが固まるのを防ぐ)
+
+# --- yt-dlp ダウンロードジョブ (v2) ---
+
+JOBS = {}
+
+
+def job_key(url):
+    return hashlib.sha1(url.encode('utf-8')).hexdigest()[:16]
+
+
+async def run_ytdlp_job(job):
+    url = job['url']
+    output_template = str(DOWNLOAD_DIR / "%(id)s.%(ext)s")
+    cmd = [
+        "yt-dlp",
+        "-f", "b[ext=mp4]/b",
+        "-o", output_template,
+        "--newline",
+        "--progress",
+        "--no-warnings",
+        "-N", "4",
+        "--retries", "10",
+        "--fragment-retries", "10",
+        "--socket-timeout", "30",
+        "--print", "after_move:FILEPATH:%(filepath)s",
+        url
+    ]
+    max_attempts = 5
+
+    try:
+        for attempt in range(1, max_attempts + 1):
+            job['attempt'] = attempt
             process = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT
+                stderr=asyncio.subprocess.STDOUT,
+                limit=1024 * 1024
             )
-
-            line_queue = asyncio.Queue()
-
-            async def reader():
-                try:
-                    while True:
-                        line = await process.stdout.readline()
-                        if not line:
-                            break
-                        await line_queue.put(line.decode('utf-8', errors='ignore').strip())
-                finally:
-                    await line_queue.put(None)
-
-            reader_task = asyncio.create_task(reader())
-
-            filename = None
-            last_progress_time = 0.0
             error_lines = []
+            last_progress_time = 0.0
 
-            try:
-                while True:
-                    try:
-                        line_str = await asyncio.wait_for(line_queue.get(), timeout=HEARTBEAT_SEC)
-                    except asyncio.TimeoutError:
-                        # [v1] ハートビート
-                        yield ": keep-alive\n\n"
-                        continue
+            while True:
+                line = await process.stdout.readline()
+                if not line:
+                    break
+                line_str = line.decode('utf-8', errors='ignore').strip()
+                if not line_str:
+                    continue
 
-                    if line_str is None:
-                        break
-                    if not line_str:
-                        continue
+                if line_str.startswith("FILEPATH:"):
+                    job['filename'] = line_str[len("FILEPATH:"):].strip()
+                elif line_str.startswith("[download]"):
+                    if "Destination:" in line_str and not job['filename']:
+                        job['filename'] = line_str.split("Destination:", 1)[1].strip()
+                    elif "has already been downloaded" in line_str:
+                        job['filename'] = line_str.split("[download]", 1)[1].replace("has already been downloaded", "").strip()
+                    now = time.monotonic()
+                    if now - last_progress_time >= 0.5:
+                        last_progress_time = now
+                        job['progress'] = f"📥 {line_str}"
+                elif line_str.startswith("[Merger]") or line_str.startswith("[ExtractAudio]"):
+                    job['progress'] = "⚙️ 映像と音声を結合中..."
+                elif line_str.startswith("ERROR"):
+                    error_lines.append(line_str)
+                elif line_str.startswith("[hlsnative]") or line_str.startswith("[info]"):
+                    job['progress'] = f"ℹ️ {line_str}"
 
-                    if line_str.startswith("FILEPATH:"):
-                        filename = line_str[len("FILEPATH:"):].strip()
-                    elif line_str.startswith("[download]"):
-                        if "Destination:" in line_str and not filename:
-                            filename = line_str.split("Destination:", 1)[1].strip()
-                        elif "has already been downloaded" in line_str:
-                            filename = line_str.split("[download]", 1)[1].replace("has already been downloaded", "").strip()
+            await process.wait()
 
-                        # [v1] 進捗は0.5秒に1回に間引く
-                        now = time.monotonic()
-                        if now - last_progress_time >= 0.5:
-                            last_progress_time = now
-                            yield sse("progress", message=f"📥 {line_str}")
-                    elif line_str.startswith("[Merger]") or line_str.startswith("[ExtractAudio]"):
-                        yield sse("progress", message="⚙️ 映像と音声を結合中...")
-                    elif line_str.startswith("ERROR"):
-                        error_lines.append(line_str)
-                    elif line_str.startswith("[hlsnative]") or line_str.startswith("[info]"):
-                        yield sse("progress", message=f"ℹ️ {line_str}")
+            if process.returncode == 0:
+                job['status'] = 'done'
+                job['progress'] = '完了しました！'
+                return
 
-                await process.wait()
+            job['error'] = "\n".join(error_lines) or f"終了コード {process.returncode}"
+            if attempt < max_attempts:
+                job['progress'] = f"⚠️ 失敗したため再試行します ({attempt}/{max_attempts}) 続きから再開します..."
+                await asyncio.sleep(3)
 
-                if process.returncode == 0:
-                    fn_param = pathlib.Path(filename).name if filename else ""
-                    yield sse("success", data={
-                        "message": "完了しました！",
-                        "file_url": f"/yt-dlp/file?path={quote(fn_param)}",
-                        "stream_url": f"/stream/file?path={quote(fn_param)}"
-                    })
-                else:
-                    err_msg = "\n".join(error_lines) or f"終了コード {process.returncode}"
-                    yield sse("error", message=f"ダウンロード失敗: {err_msg[:300]}")
-            finally:
-                # [v1] クライアント切断などで中断された場合に yt-dlp を停止
-                if process.returncode is None:
-                    try:
-                        process.kill()
-                    except ProcessLookupError:
-                        pass
-                    await process.wait()
-                reader_task.cancel()
+        job['status'] = 'error'
+    except Exception as e:
+        job['status'] = 'error'
+        job['error'] = f"サーバー内部エラー: {e}"
 
-    return sse_response(generate_stream())
+
+@app.route('/yt-dlp/start')
+async def yt_dlp_start():
+    url = request.args.get('url', '').strip()
+    if not url or not re.match(r'^https?://', url):
+        return {'ok': False, 'message': '不正なURLです'}, 400
+
+    key = job_key(url)
+    job = JOBS.get(key)
+
+    # 実行中、または完了済み(ファイルあり)のジョブには再接続するだけ
+    if job:
+        if job['status'] == 'running':
+            return {'ok': True, 'job': key}
+        if job['status'] == 'done' and job['filename'] and resolve_download_file(job['filename']):
+            return {'ok': True, 'job': key}
+
+    job = {
+        'url': url,
+        'status': 'running',
+        'progress': '🚀 yt-dlpのダウンロードを開始します...',
+        'filename': None,
+        'error': '',
+        'attempt': 0,
+    }
+    JOBS[key] = job
+    job['task'] = asyncio.create_task(run_ytdlp_job(job))
+    return {'ok': True, 'job': key}
+
+
+@app.route('/yt-dlp/status')
+async def yt_dlp_status():
+    key = request.args.get('job', '').strip()
+    job = JOBS.get(key)
+    if not job:
+        return {'ok': False, 'message': 'ジョブが見つかりません(サーバーが再起動した可能性があります)'}, 404
+
+    result = {'ok': True, 'status': job['status'], 'progress': job['progress']}
+    if job['status'] == 'done':
+        fn_param = pathlib.Path(job['filename']).name if job['filename'] else ""
+        result['file_url'] = f"/yt-dlp/file?path={quote(fn_param)}"
+        result['stream_url'] = f"/stream/file?path={quote(fn_param)}"
+    elif job['status'] == 'error':
+        result['error'] = job['error'][:300]
+    return result
 
 
 # --- ファイルストリーミング・プロキシ & ダウンロード ---
