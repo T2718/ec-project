@@ -1,7 +1,22 @@
+# ec_video_helper_v1.py
+#
+# 元ファイル(EC Video Helper 統合版)からの機能の差分 (v1):
+#   1. 長い動画で止まる主因の修正: Quart の RESPONSE_TIMEOUT / BODY_TIMEOUT (既定60秒) を無効化し、
+#      ストリーミング応答(SSE・ダウンロード・再生)が途中で打ち切られないようにした。
+#   2. yt-dlp の stderr を stdout に統合。stderr を読まずに溜めてプロセスが固まる問題を解消。
+#   3. SSE にハートビート(15秒ごと)を追加。Render等のプロキシによるアイドル切断を防止。
+#   4. yt-dlp に -N 4 / --retries / --fragment-retries / --socket-timeout を追加し、長時間DLの安定性を向上。
+#   5. 最終ファイル名を --print after_move:filepath で確実に取得。
+#   6. クライアント切断時に yt-dlp プロセスを停止し、孤児プロセスを防止。
+#   7. /stream/file に Range 対応を追加 (長い動画でもシーク可能)。パストラバーサル対策も追加。
+#   8. Selenium のページ読み込みタイムアウトを120秒に設定。
+#   9. yt-dlp の進捗表示を間引き(0.5秒に1回)し、SSE の送信量を削減。
+
 import os
 import re
 import ast
 import json
+import time
 import pathlib
 import itertools
 import asyncio
@@ -19,6 +34,10 @@ from webdriver_manager.chrome import ChromeDriverManager
 
 app = Quart(__name__)
 
+# [v1] 長時間のストリーミング応答が60秒で切られないようにする
+app.config['RESPONSE_TIMEOUT'] = None
+app.config['BODY_TIMEOUT'] = None
+
 # ダウンロード保存用ディレクトリ (yt-dlp用)
 DOWNLOAD_DIR = pathlib.Path("./downloads")
 DOWNLOAD_DIR.mkdir(exist_ok=True)
@@ -35,6 +54,26 @@ FETCH_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
 }
 
+HEARTBEAT_SEC = 15
+
+
+def sse(event_type, **kwargs):
+    payload = {"type": event_type, **kwargs}
+    return f'data: {json.dumps(payload, ensure_ascii=False)}\n\n'
+
+
+def sse_response(generator):
+    """[v1] SSE用レスポンス。タイムアウトを無効化する。"""
+    headers = {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",
+    }
+    resp = Response(generator, headers=headers)
+    resp.timeout = None
+    return resp
+
 
 # --- Selenium・手動解析関連 (main 3 ベース) ---
 
@@ -48,6 +87,7 @@ def get_headless_driver():
 
     service = Service(ChromeDriverManager().install())
     driver = webdriver.Chrome(service=service, options=chrome_options)
+    driver.set_page_load_timeout(120)  # [v1]
     return driver
 
 
@@ -410,6 +450,7 @@ HTML_TEMPLATE = """
 
     <script>
       let currentEventSource = null;
+      let finished = false;
 
       // ===================== 手動解析 (main 3) =====================
       document.getElementById('start-btn').addEventListener('click', function () {
@@ -417,6 +458,7 @@ HTML_TEMPLATE = """
         if (!url) return alert('URLを入力してください');
 
         if (currentEventSource) currentEventSource.close();
+        finished = false;
 
         const progressBox = document.getElementById('progress-box');
         const resultContainer = document.getElementById('result-container');
@@ -433,10 +475,12 @@ HTML_TEMPLATE = """
           if (data.type === 'progress') {
             progressBox.innerText = data.message;
           } else if (data.type === 'success') {
+            finished = true;
             progressBox.innerText = '✅ 解析が完了しました！';
             renderManualResult(data.data, url);
             currentEventSource.close();
           } else if (data.type === 'error') {
+            finished = true;
             progressBox.style.display = 'none';
             resultContainer.innerHTML = `<div class="card" style="color: red;">❌ エラー: ${data.message}</div>`;
             currentEventSource.close();
@@ -444,7 +488,7 @@ HTML_TEMPLATE = """
         };
 
         currentEventSource.onerror = function () {
-          progressBox.innerText = '⚠️ 通信中にエラーが発生しました。';
+          if (!finished) progressBox.innerText = '⚠️ 通信中にエラーが発生しました。';
           currentEventSource.close();
         };
       });
@@ -487,6 +531,7 @@ HTML_TEMPLATE = """
 
       function downloadWithYtdlp(targetUrl) {
         if (currentEventSource) currentEventSource.close();
+        finished = false;
 
         const progressBox = document.getElementById('progress-box');
         const resultContainer = document.getElementById('result-container');
@@ -502,10 +547,12 @@ HTML_TEMPLATE = """
           if (data.type === 'progress') {
             progressBox.innerText = data.message;
           } else if (data.type === 'success') {
+            finished = true;
             progressBox.innerText = '✅ サーバー上の処理が完了しました！即時ダウンロードできます。';
             renderCompletedVideo(data.data.file_url, data.data.stream_url, targetUrl);
             currentEventSource.close();
           } else if (data.type === 'error') {
+            finished = true;
             progressBox.style.display = 'none';
             resultContainer.innerHTML = `<div class="card" style="color: red;">❌ エラー: ${data.message}</div>`;
             currentEventSource.close();
@@ -513,7 +560,8 @@ HTML_TEMPLATE = """
         };
 
         currentEventSource.onerror = function () {
-          progressBox.innerText = '⚠️ 通信エラーが発生しました。';
+          // 完了済みの場合は何もしない。EventSourceの自動再接続(=再ダウンロード)も防ぐため必ず閉じる
+          if (!finished) progressBox.innerText = '⚠️ 通信エラーが発生しました。';
           currentEventSource.close();
         };
       }
@@ -770,11 +818,8 @@ async def inspect_query():
 async def analyze():
     url = request.args.get('url', '').strip()
 
-    def sse(event_type, **kwargs):
-        payload = {"type": event_type, **kwargs}
-        return f'data: {json.dumps(payload, ensure_ascii=False)}\n\n'
-
     async def generate_progress():
+        scraper_task = None
         try:
             if not url:
                 yield sse("error", message="URLが空です")
@@ -819,10 +864,16 @@ async def analyze():
                 except Exception as e:
                     await queue.put(('ERROR', str(e)))
 
-            asyncio.create_task(run_scraper())
+            scraper_task = asyncio.create_task(run_scraper())
 
             while True:
-                msg = await queue.get()
+                try:
+                    msg = await asyncio.wait_for(queue.get(), timeout=HEARTBEAT_SEC)
+                except asyncio.TimeoutError:
+                    # [v1] ハートビート (プロキシのアイドル切断対策)
+                    yield ": keep-alive\n\n"
+                    continue
+
                 if isinstance(msg, tuple):
                     status_type, payload = msg
                     if status_type == 'SUCCESS':
@@ -836,13 +887,7 @@ async def analyze():
         except Exception as e:
             yield sse("error", message=f"サーバー内部エラー: {e}")
 
-    headers = {
-        "Content-Type": "text/event-stream",
-        "Cache-Control": "no-cache",
-        "Connection": "keep-alive",
-        "X-Accel-Buffering": "no",
-    }
-    return Response(generate_progress(), headers=headers)
+    return sse_response(generate_progress())
 
 
 # --- yt-dlp による取得ルート (main 4) ---
@@ -851,10 +896,6 @@ async def analyze():
 async def yt_dlp_route():
     url = request.args.get('url', '').strip()
     action = request.args.get('action', 'info').strip()
-
-    def sse(event_type, **kwargs):
-        payload = {"type": event_type, **kwargs}
-        return f'data: {json.dumps(payload, ensure_ascii=False)}\n\n'
 
     async def generate_stream():
         if not url or not re.match(r'^https?://', url):
@@ -904,99 +945,179 @@ async def yt_dlp_route():
                 "-f", "b[ext=mp4]/b",
                 "-o", output_template,
                 "--newline",
+                "--progress",
                 "--no-warnings",
+                "-N", "4",                      # [v1] フラグメント並列DL
+                "--retries", "10",              # [v1]
+                "--fragment-retries", "10",     # [v1]
+                "--socket-timeout", "30",       # [v1]
+                "--print", "after_move:FILEPATH:%(filepath)s",  # [v1] 最終ファイルパス取得
                 url
             ]
 
+            # [v1] stderr を stdout に統合 (読まれない stderr が詰まってプロセスが固まるのを防ぐ)
             process = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
+                stderr=asyncio.subprocess.STDOUT
             )
 
+            line_queue = asyncio.Queue()
+
+            async def reader():
+                try:
+                    while True:
+                        line = await process.stdout.readline()
+                        if not line:
+                            break
+                        await line_queue.put(line.decode('utf-8', errors='ignore').strip())
+                finally:
+                    await line_queue.put(None)
+
+            reader_task = asyncio.create_task(reader())
+
             filename = None
-            while True:
-                line = await process.stdout.readline()
-                if not line:
-                    break
-                line_str = line.decode('utf-8', errors='ignore').strip()
+            last_progress_time = 0.0
+            error_lines = []
 
-                if line_str.startswith("[download]"):
-                    yield sse("progress", message=f"📥 {line_str}")
-                    if "Destination:" in line_str:
-                        filename = line_str.split("Destination:", 1)[1].strip()
-                    elif "has already been downloaded" in line_str:
-                        filename = line_str.split("[download]", 1)[1].replace("has already been downloaded", "").strip()
+            try:
+                while True:
+                    try:
+                        line_str = await asyncio.wait_for(line_queue.get(), timeout=HEARTBEAT_SEC)
+                    except asyncio.TimeoutError:
+                        # [v1] ハートビート
+                        yield ": keep-alive\n\n"
+                        continue
 
-                elif line_str.startswith("[Merger]") or line_str.startswith("[ExtractAudio]"):
-                    yield sse("progress", message="⚙️ 映像と音声を結合中...")
+                    if line_str is None:
+                        break
+                    if not line_str:
+                        continue
 
-            await process.wait()
+                    if line_str.startswith("FILEPATH:"):
+                        filename = line_str[len("FILEPATH:"):].strip()
+                    elif line_str.startswith("[download]"):
+                        if "Destination:" in line_str and not filename:
+                            filename = line_str.split("Destination:", 1)[1].strip()
+                        elif "has already been downloaded" in line_str:
+                            filename = line_str.split("[download]", 1)[1].replace("has already been downloaded", "").strip()
 
-            if process.returncode == 0:
-                fn_param = pathlib.Path(filename).name if filename else ""
-                yield sse("success", data={
-                    "message": "完了しました！",
-                    "file_url": f"/yt-dlp/file?path={quote(fn_param)}",
-                    "stream_url": f"/stream/file?path={quote(fn_param)}"
-                })
-            else:
-                stderr_data = await process.stderr.read()
-                err_msg = stderr_data.decode('utf-8', errors='ignore')
-                yield sse("error", message=f"ダウンロード失敗: {err_msg[:200]}")
+                        # [v1] 進捗は0.5秒に1回に間引く
+                        now = time.monotonic()
+                        if now - last_progress_time >= 0.5:
+                            last_progress_time = now
+                            yield sse("progress", message=f"📥 {line_str}")
+                    elif line_str.startswith("[Merger]") or line_str.startswith("[ExtractAudio]"):
+                        yield sse("progress", message="⚙️ 映像と音声を結合中...")
+                    elif line_str.startswith("ERROR"):
+                        error_lines.append(line_str)
+                    elif line_str.startswith("[hlsnative]") or line_str.startswith("[info]"):
+                        yield sse("progress", message=f"ℹ️ {line_str}")
 
-    headers = {
-        "Content-Type": "text/event-stream",
-        "Cache-Control": "no-cache",
-        "Connection": "keep-alive",
-        "X-Accel-Buffering": "no",
-    }
-    return Response(generate_stream(), headers=headers)
+                await process.wait()
+
+                if process.returncode == 0:
+                    fn_param = pathlib.Path(filename).name if filename else ""
+                    yield sse("success", data={
+                        "message": "完了しました！",
+                        "file_url": f"/yt-dlp/file?path={quote(fn_param)}",
+                        "stream_url": f"/stream/file?path={quote(fn_param)}"
+                    })
+                else:
+                    err_msg = "\n".join(error_lines) or f"終了コード {process.returncode}"
+                    yield sse("error", message=f"ダウンロード失敗: {err_msg[:300]}")
+            finally:
+                # [v1] クライアント切断などで中断された場合に yt-dlp を停止
+                if process.returncode is None:
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+                    await process.wait()
+                reader_task.cancel()
+
+    return sse_response(generate_stream())
 
 
 # --- ファイルストリーミング・プロキシ & ダウンロード ---
 
-@app.route('/stream/file')
-async def stream_file_route():
-    filename = request.args.get('path', '').strip()
-    file_path = DOWNLOAD_DIR / filename
+def resolve_download_file(filename):
+    """[v1] ダウンロードディレクトリ外へのアクセスを防ぐ"""
+    safe_name = pathlib.Path(filename).name
+    if not safe_name:
+        return None
+    file_path = DOWNLOAD_DIR / safe_name
+    if not file_path.exists() or not file_path.is_file():
+        return None
+    return file_path
 
-    if not filename or not file_path.exists() or not file_path.is_file():
-        return "ファイルが見つかりません", 404
 
-    @stream_with_context
+async def file_stream_response(file_path, extra_headers=None):
+    """[v1] Range 対応のファイル配信 (長い動画のシーク対応)"""
+    size = file_path.stat().st_size
+    start, end = 0, size - 1
+    status = 200
+
+    range_header = request.headers.get('Range', '')
+    m = re.match(r'bytes=(\d*)-(\d*)', range_header)
+    if m and (m.group(1) or m.group(2)):
+        if m.group(1):
+            start = int(m.group(1))
+            if m.group(2):
+                end = min(int(m.group(2)), size - 1)
+        else:
+            # 末尾からのバイト数指定 (bytes=-N)
+            start = max(size - int(m.group(2)), 0)
+        if start > end or start >= size:
+            return Response("Range Not Satisfiable", status=416,
+                            headers={"Content-Range": f"bytes */{size}"})
+        status = 206
+
+    length = end - start + 1
+
     async def stream_file():
         async with aiofiles.open(file_path, mode='rb') as f:
-            while chunk := await f.read(65536):
+            await f.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = await f.read(min(65536, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
                 yield chunk
 
     headers = {
         "Content-Type": "video/mp4",
-        "Content-Length": str(file_path.stat().st_size)
+        "Content-Length": str(length),
+        "Accept-Ranges": "bytes",
     }
-    return Response(stream_file(), headers=headers)
+    if status == 206:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    if extra_headers:
+        headers.update(extra_headers)
+
+    resp = Response(stream_file(), status=status, headers=headers)
+    resp.timeout = None  # [v1]
+    return resp
+
+
+@app.route('/stream/file')
+async def stream_file_route():
+    file_path = resolve_download_file(request.args.get('path', '').strip())
+    if not file_path:
+        return "ファイルが見つかりません", 404
+    return await file_stream_response(file_path)
 
 
 @app.route('/yt-dlp/file')
 async def yt_dlp_file_route():
-    filename = request.args.get('path', '').strip()
-    file_path = DOWNLOAD_DIR / filename
-
-    if not filename or not file_path.exists() or not file_path.is_file():
+    file_path = resolve_download_file(request.args.get('path', '').strip())
+    if not file_path:
         return "ファイルが見つかりません", 404
-
-    @stream_with_context
-    async def stream_file():
-        async with aiofiles.open(file_path, mode='rb') as f:
-            while chunk := await f.read(65536):
-                yield chunk
-
-    headers = {
-        "Content-Disposition": f'attachment; filename="{filename}"',
-        "Content-Type": "video/mp4",
-        "Content-Length": str(file_path.stat().st_size)
-    }
-    return Response(stream_file(), headers=headers)
+    return await file_stream_response(
+        file_path,
+        {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(file_path.name)}"}
+    )
 
 
 @app.route('/download')
@@ -1013,7 +1134,7 @@ async def download():
     }
 
     timeout = httpx.Timeout(connect=15.0, read=None, write=None, pool=None)
-    transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0")
+    transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0", retries=3)
 
     client = None
     r = None
@@ -1045,13 +1166,15 @@ async def download():
             await client.aclose()
 
     response_headers = {
-        "Content-Disposition": f'attachment; filename="{filename}"',
+        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
         "Content-Type": r.headers.get("Content-Type", "video/mp4")
     }
     if "Content-Length" in r.headers:
         response_headers["Content-Length"] = r.headers["Content-Length"]
 
-    return Response(stream_download(), headers=response_headers)
+    resp = Response(stream_download(), headers=response_headers)
+    resp.timeout = None  # [v1] 長時間ダウンロードが60秒で切れないようにする
+    return resp
 
 
 if __name__ == '__main__':
