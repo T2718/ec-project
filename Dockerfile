@@ -1,6 +1,6 @@
 FROM python:3.10-slim
 
-# 各種依存パッケージ、ffmpeg、Google Chromeのインストール
+# Chrome(Selenium用)・ffmpeg・必要ツールのインストール
 RUN apt-get update && apt-get install -y \
     wget \
     gnupg \
@@ -19,8 +19,9 @@ WORKDIR /app
 COPY . .
 
 # 依存ライブラリのインストール
-RUN pip install --no-cache-dir -r requirements_v1.txt uvicorn gunicorn
+RUN pip install --no-cache-dir -r requirements.txt uvicorn gunicorn
 
-# ワーカーは1つ固定（library.jsonのメモリキャッシュ整合性のため）
-# Renderから割り当てられる PORT 環境変数（無ければ5000）で起動
-CMD exec gunicorn -w 1 -k uvicorn.workers.UvicornWorker -b 0.0.0.0:${PORT:-5000} --timeout 600 main_v1:app
+# ワーカーは1つ固定(ジョブ情報をメモリ上で共有するため)
+# --timeout 0: 長時間のダウンロードでワーカーが強制終了されないようにする
+# Renderが渡すPORTで待ち受ける(未設定なら10000)
+CMD ["sh", "-c", "gunicorn -w 1 -k uvicorn.workers.UvicornWorker --timeout 0 --bind 0.0.0.0:${PORT:-10000} main:app"]
