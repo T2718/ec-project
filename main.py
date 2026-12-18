@@ -1,6 +1,11 @@
-# ec_video_helper_v5.py
+# ec_video_helper_v6.py
 #
-# v4からの機能の差分 (v5):
+# v5からの機能の差分 (v6):
+#   1. 【重要な不具合修正】v5は画面のJavaScriptに構文エラーがあり、ボタンを押しても何も動かなかった。
+#      (ログ表示用の改行 '\\n' がPythonの文字列として解釈され、JSの文字列が壊れていた)
+#      v6で修正済み。他の機能はv5と同じ。
+#
+# v5の差分:
 #   1. yt-dlp取得を「URL固定+自前の再開ダウンロード」方式に変更 (破損の根本対策)。
 #      v4まではyt-dlpが再試行のたびにURLを取り直しており、CDN側で別のエンコード/別のURLが返ると、
 #      続きを繋いだ「継ぎ目」で動画が壊れていた。v5ではyt-dlpは「直接URLの取得」だけに使い、
@@ -254,7 +259,7 @@ HTML_TEMPLATE = """
   <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>EC Video Helper v5</title>
+    <title>EC Video Helper v6</title>
     <style>
       body {
         font-family: Arial, sans-serif;
@@ -451,7 +456,7 @@ HTML_TEMPLATE = """
       </div>
     </div>
 
-    <h2>🎬 EC動画解析 & ダウンロード <small style="font-size: 12px; color: #888;">v5</small></h2>
+    <h2>🎬 EC動画解析 & ダウンロード <small style="font-size: 12px; color: #888;">v6</small></h2>
     <div>
       <input type="text" id="url-input" placeholder="動画のURLを入力（zozo / spankbang / 直接動画URL）" required>
       <div class="btn-group">
@@ -581,7 +586,7 @@ HTML_TEMPLATE = """
             failCount = 0;
 
             if (data.status === 'running') {
-              progressBox.innerText = data.progress + (data.log && data.log.length ? '\n' + data.log.join('\n') : '');
+              progressBox.innerText = data.progress + (data.log && data.log.length ? '\\n' + data.log.join('\\n') : '');
             } else if (data.status === 'done') {
               if (persist) clearActiveJob();
               if (kind === 'analyze') {
@@ -593,7 +598,7 @@ HTML_TEMPLATE = """
               }
               return;
             } else if (data.status === 'error') {
-              showError('失敗: ' + (data.error || '') + (data.log && data.log.length ? '\n' + data.log.join('\n') : ''));
+              showError('失敗: ' + (data.error || '') + (data.log && data.log.length ? '\\n' + data.log.join('\\n') : ''));
               return;
             }
           } catch (e) {
