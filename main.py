@@ -1,15 +1,15 @@
-# ec_video_helper_v3.py
+# ec_video_helper_v4.py
 #
-# v2からの機能の差分 (v3):
-#   1. 「自作(手動解析)」のダウンロードも、yt-dlpと同じバックグラウンドジョブ方式に変更 (/direct/start)。
-#      サーバーが動画をdownloads/へ保存し、切断されたらRangeで続きから自動再開、最後まで自動で完了させる。
-#      完了後にブラウザへ保存/再生リンクを表示。.m3u8 の場合は自動でyt-dlpジョブに切り替え。
-#   2. ボタンの押し直しは不要。通信エラー・サーバー再起動(ジョブ消失)・ページ再読み込みのいずれでも
-#      クライアントが自動で再開する (localStorageに実行中ジョブを記録)。
-#   3. yt-dlp側: 再試行回数を30回に増やし、180秒無応答(停止)を検知したら自動で止めて続きから再開。
-#      最初から1%も進まない失敗(URL不正など)は3回で打ち切り。
-#   4. 破損防止: 再開は「書き込み済みバイト数」からのRange指定のみ。サーバーがRangeを無視した場合は最初からやり直す。
-#      Accept-Encoding: identity で圧縮によるサイズ不一致を防止。
+# v3からの機能の差分 (v4):
+#   1. 「手動解析」(Selenium)もSSEをやめ、バックグラウンドジョブ+ポーリング(/analyze/start)に変更。
+#      これで画面側のSSE(EventSource)は全て廃止。通信が切れても解析は継続し、失敗時は自動で最大3回再試行。
+#   2. 画面タイトルにバージョン(v4)を表示。古いファイル/キャッシュのまま動いていないか確認できる。
+#   3. トップページに Cache-Control: no-store を付与 (iPadのSafariが古い画面を使い回さないように)。
+#   4. 通信エラー時、画面に原因(例外内容・HTTPステータス)を表示。サーバー側も例外をログ(traceback)出力。
+#
+# v3の差分:
+#   自作(直接URL)DLのジョブ化(Range自動再開) / 押し直し不要の自動再開(localStorage) /
+#   yt-dlp 30回再試行・停止検知 / 破損防止(Range位置検証)
 #
 # v2の差分:
 #   yt-dlpのバックグラウンドジョブ化 / 進捗ポーリング / 同URL再押しで再接続 / 自動再試行 / readline上限拡張
@@ -24,6 +24,7 @@ import ast
 import json
 import time
 import hashlib
+import traceback
 import pathlib
 import itertools
 import asyncio
@@ -246,7 +247,7 @@ HTML_TEMPLATE = """
   <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>EC Video Helper (統合版)</title>
+    <title>EC Video Helper v4</title>
     <style>
       body {
         font-family: Arial, sans-serif;
@@ -443,7 +444,7 @@ HTML_TEMPLATE = """
       </div>
     </div>
 
-    <h2>🎬 EC動画解析 & ダウンロード</h2>
+    <h2>🎬 EC動画解析 & ダウンロード <small style="font-size: 12px; color: #888;">v4</small></h2>
     <div>
       <input type="text" id="url-input" placeholder="動画のURLを入力（zozo / spankbang / 直接動画URL）" required>
       <div class="btn-group">
@@ -463,41 +464,7 @@ HTML_TEMPLATE = """
       document.getElementById('start-btn').addEventListener('click', function () {
         const url = document.getElementById('url-input').value.trim();
         if (!url) return alert('URLを入力してください');
-
-        if (currentEventSource) currentEventSource.close();
-        finished = false;
-
-        const progressBox = document.getElementById('progress-box');
-        const resultContainer = document.getElementById('result-container');
-
-        progressBox.style.display = 'block';
-        progressBox.innerText = '🚀 サーバーへ解析要求を送信中...';
-        resultContainer.innerHTML = '';
-
-        currentEventSource = new EventSource('/analyze?url=' + encodeURIComponent(url));
-
-        currentEventSource.onmessage = function (event) {
-          const data = JSON.parse(event.data);
-
-          if (data.type === 'progress') {
-            progressBox.innerText = data.message;
-          } else if (data.type === 'success') {
-            finished = true;
-            progressBox.innerText = '✅ 解析が完了しました！';
-            renderManualResult(data.data, url);
-            currentEventSource.close();
-          } else if (data.type === 'error') {
-            finished = true;
-            progressBox.style.display = 'none';
-            resultContainer.innerHTML = `<div class="card" style="color: red;">❌ エラー: ${data.message}</div>`;
-            currentEventSource.close();
-          }
-        };
-
-        currentEventSource.onerror = function () {
-          if (!finished) progressBox.innerText = '⚠️ 通信中にエラーが発生しました。';
-          currentEventSource.close();
-        };
+        runJob('analyze', url);
       });
 
       function renderManualResult(data, originalUrl) {
@@ -554,7 +521,9 @@ HTML_TEMPLATE = """
       function downloadDirect(targetUrl) { return runJob('direct', targetUrl); }
 
       async function startJob(kind, targetUrl) {
-        const endpoint = kind === 'direct' ? '/direct/start?video_url=' : '/yt-dlp/start?url=';
+        let endpoint = '/yt-dlp/start?url=';
+        if (kind === 'direct') endpoint = '/direct/start?video_url=';
+        if (kind === 'analyze') endpoint = '/analyze/start?url=';
         const res = await fetch(endpoint + encodeURIComponent(targetUrl));
         return await res.json();
       }
@@ -564,16 +533,17 @@ HTML_TEMPLATE = """
         if (!targetUrl) return alert('URLを入力してください');
         if (currentEventSource) currentEventSource.close();
         const myToken = ++pollToken;
+        const persist = kind !== 'analyze';
 
         const progressBox = document.getElementById('progress-box');
         const resultContainer = document.getElementById('result-container');
         progressBox.style.display = 'block';
-        progressBox.innerText = '🚀 ダウンロードジョブを開始しています...';
+        progressBox.innerText = '🚀 ジョブを開始しています...';
         resultContainer.innerHTML = '';
-        saveActiveJob(kind, targetUrl);
+        if (persist) saveActiveJob(kind, targetUrl);
 
         const showError = (message) => {
-          clearActiveJob();
+          if (persist) clearActiveJob();
           progressBox.style.display = 'none';
           resultContainer.innerHTML = `<div class="card" style="color: red;">❌ ${escapeHtml(message || 'エラー')}</div>`;
         };
@@ -597,23 +567,32 @@ HTML_TEMPLATE = """
               await sleep(2000);
               continue;
             }
+            if (!res.ok) {
+              throw new Error('HTTP ' + res.status);
+            }
             const data = await res.json();
             failCount = 0;
 
             if (data.status === 'running') {
               progressBox.innerText = data.progress;
             } else if (data.status === 'done') {
-              clearActiveJob();
-              progressBox.innerText = '✅ サーバー上の処理が完了しました！即時ダウンロードできます。';
-              renderCompletedVideo(data.file_url, data.stream_url, targetUrl);
+              if (persist) clearActiveJob();
+              if (kind === 'analyze') {
+                progressBox.innerText = '✅ 解析が完了しました！';
+                renderManualResult(data.result, targetUrl);
+              } else {
+                progressBox.innerText = '✅ サーバー上の処理が完了しました！即時ダウンロードできます。';
+                renderCompletedVideo(data.file_url, data.stream_url, targetUrl);
+              }
               return;
             } else if (data.status === 'error') {
-              showError('ダウンロード失敗: ' + (data.error || ''));
+              showError('失敗: ' + (data.error || ''));
               return;
             }
           } catch (e) {
             failCount++;
-            progressBox.innerText = `🔄 通信が切れました。再接続中... (${failCount}) ※サーバー側のダウンロードは継続中です`;
+            const reason = (e && e.message) ? e.message : String(e);
+            progressBox.innerText = `🔄 通信が切れました。再接続中... (${failCount}) [${reason}]\n※サーバー側の処理は継続中です`;
           }
           await sleep(1500);
         }
@@ -828,7 +807,11 @@ HTML_TEMPLATE = """
 
 @app.route('/')
 async def index():
-    return await render_template_string(HTML_TEMPLATE)
+    html = await render_template_string(HTML_TEMPLATE)
+    return Response(html, headers={
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+    })
 
 
 # --- 開発パネル用エンドポイント (main 3) ---
@@ -876,82 +859,75 @@ async def inspect_query():
     return {'ok': True, 'matched_ids': matched_ids}
 
 
-# --- 動画手動解析 (main 3) ---
+# --- 動画手動解析 (main 3) : ジョブ方式 ---
 
-@app.route('/analyze')
-async def analyze():
-    url = request.args.get('url', '').strip()
+class ProgressSink:
+    """getBySeleniumAsync の進捗メッセージをジョブに書き込む"""
 
-    async def generate_progress():
-        scraper_task = None
-        try:
-            if not url:
-                yield sse("error", message="URLが空です")
-                return
+    def __init__(self, job):
+        self.job = job
 
-            if not re.match(r'^https?://([^/]+)', url):
-                yield sse("error", message="不正なURL構造です")
-                return
+    async def put(self, msg):
+        self.job['progress'] = msg
 
-            parsed_url = urlparse(url)
-            sitename = parsed_url.netloc
-            site = siteList.get(sitename, {'name': 'other'})
 
-            if parsed_url.path.lower().endswith(VIDEO_EXTENSIONS):
-                yield sse("progress", message="⚡ 直接動画URLを検出しました。解析をスキップします...")
-                filename = pathlib.Path(parsed_url.path).name or "direct_video.mp4"
-                direct_data = {
-                    'title': filename,
-                    'video_url': url,
-                    'information': {'ファイル名': filename, 'タイプ': '直接動画リンク'}
-                }
-                yield sse("success", data=direct_data)
-                return
+async def run_analyze_job(job):
+    url = job['url']
+    try:
+        parsed_url = urlparse(url)
+        site = siteList.get(parsed_url.netloc, {'name': 'other'})
 
-            queue = asyncio.Queue()
+        if parsed_url.path.lower().endswith(VIDEO_EXTENSIONS):
+            filename = pathlib.Path(parsed_url.path).name or "direct_video.mp4"
+            job['result'] = {
+                'title': filename,
+                'video_url': url,
+                'information': {'ファイル名': filename, 'タイプ': '直接動画リンク'}
+            }
+            job['progress'] = "⚡ 直接動画URLを検出しました"
+            job['status'] = 'done'
+            return
 
-            async def run_scraper():
-                try:
-                    html_text = await getBySeleniumAsync(url, queue)
-                    await queue.put("🔍 解析用スープを作成中 (BeautifulSoup)...")
-                    soup = BeautifulSoup(html_text, 'html.parser')
+        sink = ProgressSink(job)
+        last_error = ''
+        for attempt in range(1, 4):
+            try:
+                html_text = await getBySeleniumAsync(url, sink)
+                job['progress'] = "🔍 解析用スープを作成中 (BeautifulSoup)..."
+                soup = BeautifulSoup(html_text, 'html.parser')
 
-                    await queue.put("⚡ ターゲットデータを抽出中...")
-                    if site['name'] == 'zozo':
-                        data = getZozo(soup)
-                    elif site['name'] == 'spank':
-                        data = getSpank(soup)
-                    else:
-                        data = {'title': 'Unknown', 'status': ['Unsupported site']}
-
-                    await queue.put(('SUCCESS', data))
-                except Exception as e:
-                    await queue.put(('ERROR', str(e)))
-
-            scraper_task = asyncio.create_task(run_scraper())
-
-            while True:
-                try:
-                    msg = await asyncio.wait_for(queue.get(), timeout=HEARTBEAT_SEC)
-                except asyncio.TimeoutError:
-                    # [v1] ハートビート (プロキシのアイドル切断対策)
-                    yield ": keep-alive\n\n"
-                    continue
-
-                if isinstance(msg, tuple):
-                    status_type, payload = msg
-                    if status_type == 'SUCCESS':
-                        yield sse("success", data=payload)
-                    else:
-                        yield sse("error", message=payload)
-                    break
+                job['progress'] = "⚡ ターゲットデータを抽出中..."
+                if site['name'] == 'zozo':
+                    data = getZozo(soup)
+                elif site['name'] == 'spank':
+                    data = getSpank(soup)
                 else:
-                    yield sse("progress", message=msg)
+                    data = {'title': 'Unknown', 'status': ['Unsupported site']}
 
-        except Exception as e:
-            yield sse("error", message=f"サーバー内部エラー: {e}")
+                job['result'] = data
+                job['status'] = 'done'
+                return
+            except Exception as e:
+                last_error = str(e) or e.__class__.__name__
+                traceback.print_exc()
+                job['progress'] = f"⚠️ 解析に失敗したため再試行します ({attempt}/3)"
+                await asyncio.sleep(3)
 
-    return sse_response(generate_progress())
+        job['status'] = 'error'
+        job['error'] = f"解析に失敗しました: {last_error[:200]}"
+    except Exception as e:
+        traceback.print_exc()
+        job['status'] = 'error'
+        job['error'] = f"サーバー内部エラー: {e}"
+
+
+@app.route('/analyze/start')
+async def analyze_start():
+    url = request.args.get('url', '').strip()
+    if not url or not re.match(r'^https?://([^/]+)', url):
+        return {'ok': False, 'message': '不正なURLです'}, 400
+    key = start_job(job_key('analyze:' + url), url, run_analyze_job, kind='analyze')
+    return {'ok': True, 'job': key}
 
 
 # --- yt-dlp による取得ルート (main 4) ---
@@ -1109,6 +1085,7 @@ async def run_ytdlp_job(job):
         job['status'] = 'error'
     except Exception as e:
         job['status'] = 'error'
+        traceback.print_exc()
         job['error'] = f"サーバー内部エラー: {e}"
 
 
@@ -1212,10 +1189,11 @@ async def run_direct_job(job):
         job['status'] = 'error'
     except Exception as e:
         job['status'] = 'error'
+        traceback.print_exc()
         job['error'] = f"サーバー内部エラー: {e}"
 
 
-def start_job(key, url, runner):
+def start_job(key, url, runner, kind='download'):
     job = JOBS.get(key)
     if job:
         if job['status'] == 'running':
@@ -1225,6 +1203,8 @@ def start_job(key, url, runner):
 
     job = {
         'key': key,
+        'kind': kind,
+        'result': None,
         'url': url,
         'status': 'running',
         'progress': '🚀 ダウンロードを開始します...',
@@ -1269,7 +1249,9 @@ async def yt_dlp_status():
         return {'ok': False, 'message': 'ジョブが見つかりません(サーバーが再起動した可能性があります)'}, 404
 
     result = {'ok': True, 'status': job['status'], 'progress': job['progress']}
-    if job['status'] == 'done':
+    if job['status'] == 'done' and job.get('kind') == 'analyze':
+        result['result'] = job['result']
+    elif job['status'] == 'done':
         fn_param = pathlib.Path(job['filename']).name if job['filename'] else ""
         result['file_url'] = f"/yt-dlp/file?path={quote(fn_param)}"
         result['stream_url'] = f"/stream/file?path={quote(fn_param)}"
